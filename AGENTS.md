@@ -14,14 +14,9 @@ Default scope is `Mail.ReadBasic`; the shared Microsoft auth app registration st
 
 Never write tokens, message bodies, or customer mailbox contents into source fixtures/logs. Use stable synthetic data and verify `--output json` remains machine-readable. A successful local test does not prove live mailbox access or delivery. Tagged MSI publishing/per-machine installation changes distribution or host state and requires the corresponding release procedure; preserve `invoke.ps1` as the Windows operator entrypoint.
 
-## Secret gate before publication
+## Secret protection
 
-Before publishing the current PR branch, commit the complete candidate and run
-`python3 scripts/secret_gate.py` (native Windows: `python`). Require exit 0;
-missing tooling/authentication, scan errors and skipped scans block publication.
-Then run the existing repository gates. Repeat after changing outgoing commits.
-Push exactly the scanned HEAD. This PR scan covers the current branch against its
-fetched intended base; other refs, multi-ref pushes and rewritten history require
-`--pre-push` with Git's complete ref-update stream. Stop if any pushed ref is
-uncovered. See [secret scanning](SECRET-SCANNING.md) for base selection, new branches,
-pre-push input and prerequisites. Preserve GitGuardian App, CI and Gitleaks checks.
+The local ggshield secret gate (`scripts/secret_gate.py`) was retired on
+2026-12-02 by owner decision (see MTG-Thomas/bifrost-infra#2567); publication
+no longer runs it. Secret protection relies on the remaining server-side checks,
+branch protection and review. Never commit credentials.
