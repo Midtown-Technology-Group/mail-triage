@@ -44,7 +44,10 @@ class OutputRenderer:
             print(json.dumps(payload.model_dump(), separators=(",", ":")))
             return
         if hasattr(payload, "count"):
-            summary = f"{payload.action}: {payload.count} item(s) in {payload.mailbox}"
+            outcome = f"{payload.count} item(s)"
+            if getattr(payload, "failed_ids", None):
+                outcome = f"{payload.count} succeeded, {len(payload.failed_ids)} failed"
+            summary = f"{payload.action}: {outcome} in {payload.mailbox}"
             if getattr(payload, "folder", None):
                 summary += f" -> {payload.folder}"
             self.console.print(summary, markup=False)
