@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 class MailItem(BaseModel):
@@ -29,6 +29,16 @@ class MailActionResult(BaseModel):
     folder: str | None = None
     ids: list[str] = Field(default_factory=list)
     failed_ids: list[str] = Field(default_factory=list)
+
+
+class MatchingReadResult(MailActionResult):
+    uncertain_ids: list[str] = Field(default_factory=list)
+    unattempted_ids: list[str] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def complete(self) -> bool:
+        return not (self.failed_ids or self.uncertain_ids or self.unattempted_ids)
 
 
 class SentMessageResult(BaseModel):

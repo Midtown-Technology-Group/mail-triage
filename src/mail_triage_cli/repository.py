@@ -1,9 +1,84 @@
 from __future__ import annotations
 
+import math
 import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 from mail_triage_cli.models import MailItem
+
+_BATCH_SIZE = 20
+_MAX_RETRY_WAIT = 300
+
+
+class BatchInterrupted(Exception):
+    """The usual (completed, failed) pair cannot describe a stopped batch."""
+
+    def __init__(
+        self, completed: list[str], failed: list[str], uncertain: list[str], unattempted: list[str]
+    ) -> None:
+        super().__init__("Batch update incomplete")
+        self.completed = completed
+        self.failed = failed
+        self.uncertain = uncertain
+        self.unattempted = unattempted
+
+
+def _batch_responses(payload) -> dict[str, dict]:
+    # Only a unique response for this request ID can confirm a write.
+    rows = payload.get("responses") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    responses = {}
+    for row in rows:
+        if isinstance(row, dict):
+            key = str(row.get("id"))
+            responses[key] = row if key not in responses else {}
+    return responses
+
+
+def _retry_after(response: dict, fallback: int) -> int:
+    headers = response.get("headers")
+    if not isinstance(headers, dict):
+        return fallback
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if value is None:
+        return fallback
+    delay = str(value).strip()
+    if delay.isascii() and delay.isdigit():
+        try:
+            return int(delay)
+        except ValueError:  # More digits than Python can convert.
+            return _MAX_RETRY_WAIT + 1
+    try:
+        deadline = parsedate_to_datetime(delay).timestamp()
+        return max(0, math.ceil(deadline - time.time()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return fallback
+
+
+def _record_batch(
+    payload: dict, pending: list[str], completed: list[str], failed: list[str], fallback: int
+) -> tuple[list[str], list[str], int]:
+    """Record definitive receipts and separate rejected throttles from unknown writes."""
+    responses = _batch_responses(payload)
+    throttled, uncertain = [], []
+    wait = 0
+    for index, message_id in enumerate(pending):
+        response = responses.get(str(index), {})
+        status = response.get("status")
+        if not isinstance(status, int):
+            uncertain.append(message_id)
+        elif status in (200, 204):
+            completed.append(message_id)
+        elif status == 429:
+            throttled.append(message_id)
+            wait = max(wait, _retry_after(response, fallback))
+        elif 400 <= status < 500 and status != 408:
+            failed.append(message_id)
+        else:
+            uncertain.append(message_id)
+    return throttled, uncertain, wait
 
 
 class MailRepository:
@@ -61,14 +136,15 @@ class MailRepository:
         is_read: bool = True,
         max_attempts: int = 3,
     ) -> tuple[list[str], list[str]]:
-        pending = list(ids)
+        selection = list(dict.fromkeys(ids))
         completed: list[str] = []
         failed: list[str] = []
 
-        for attempt in range(max_attempts):
-            retry_ids: list[str] = []
-            for offset in range(0, len(pending), 20):
-                batch = pending[offset : offset + 20]
+        for offset in range(0, len(selection), _BATCH_SIZE):
+            end = offset + _BATCH_SIZE
+            pending = selection[offset:end]
+            uncertain = []
+            for attempt in range(max_attempts):
                 requests = [
                     {
                         "id": str(index),
@@ -77,27 +153,22 @@ class MailRepository:
                         "headers": {"Content-Type": "application/json"},
                         "body": {"isRead": is_read},
                     }
-                    for index, message_id in enumerate(batch)
+                    for index, message_id in enumerate(pending)
                 ]
-                payload = self.client.post("/$batch", {"requests": requests})
-                responses = {str(row.get("id")): row for row in payload.get("responses", [])}
+                try:
+                    payload = self.client.post("/$batch", {"requests": requests})
+                except Exception as exc:
+                    # A lost response does not prove the PATCHes were rejected.
+                    raise BatchInterrupted(completed, failed, pending, selection[end:]) from exc
 
-                for index, message_id in enumerate(batch):
-                    response = responses.get(str(index), {})
-                    status = int(response.get("status") or 0)
-                    if 200 <= status < 300:
-                        completed.append(message_id)
-                    elif status in {429, 500, 502, 503, 504} and attempt + 1 < max_attempts:
-                        retry_ids.append(message_id)
-                    else:
-                        failed.append(message_id)
+                pending, uncertain, wait = _record_batch(payload, pending, completed, failed, 2**attempt)
+                if uncertain or not pending or wait > _MAX_RETRY_WAIT or attempt + 1 == max_attempts:
+                    break
+                time.sleep(wait)
 
-            pending = retry_ids
-            if not pending:
-                break
-            time.sleep(2**attempt)
-
-        failed.extend(pending)
+            failed.extend(pending)
+            if uncertain or (pending and end < len(selection)):
+                raise BatchInterrupted(completed, failed, uncertain, selection[end:])
         return completed, failed
 
     def delete_messages(self, ids: list[str], mailbox: str = "me") -> int:
