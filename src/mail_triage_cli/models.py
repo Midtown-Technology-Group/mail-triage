@@ -34,11 +34,13 @@ class MailActionResult(BaseModel):
 class MatchingReadResult(MailActionResult):
     uncertain_ids: list[str] = Field(default_factory=list)
     unattempted_ids: list[str] = Field(default_factory=list)
+    cancelled: bool = False
+    retry_after_seconds: int = 0
 
     @computed_field
     @property
     def complete(self) -> bool:
-        return not (self.failed_ids or self.uncertain_ids or self.unattempted_ids)
+        return not (self.cancelled or self.failed_ids or self.uncertain_ids or self.unattempted_ids)
 
 
 class SentMessageResult(BaseModel):

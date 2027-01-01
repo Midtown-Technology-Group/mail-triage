@@ -59,18 +59,22 @@ Each invocation selects mail again and can pick up new arrivals. For a retry, us
 `read --mailbox <original-mailbox> -- <exact-id> ...` with the same account and
 only the original IDs you have verified still need the change.
 
-An incomplete batch prints a receipt and exits 1. With `--output json`, check
-`complete` and keep the receipt private. The CLI writes no recovery file.
+An incomplete batch prints a receipt and exits 1. Ctrl+C during a batch or
+retry wait prints the receipt and exits 130. With `--output json`, check
+`complete` and `cancelled`. Keep the receipt private. The CLI writes no recovery file.
 
 - `ids` and `count` cover confirmed updates. Leave them out of retries.
 - `failed_ids` were rejected. Resolve the cause before retrying.
 - `uncertain_ids` may already have changed. Check their state before taking any further action.
 - `unattempted_ids` were selected but never submitted.
 
-The CLI retries only explicitly throttled subrequests (429), up to three attempts
-per ID. It waits for the longest applicable `Retry-After`, with exponential
+The CLI retries only explicit throttles (429). Whole-batch and per-item
+responses share a limit of three submissions per ID. A throttle remains a known
+rejection during backoff. An interrupted submission is uncertain.
+The CLI waits for the longest applicable `Retry-After`, with exponential
 backoff if absent or invalid. It stops on an ambiguous write, exhausted retries
-or a requested wait over five minutes. Respect any remaining delay before retrying.
+or a requested wait over five minutes. The receipt reports any remaining wait
+in `retry_after_seconds`, measured from when the operation stopped.
 
 ## Windows MSI
 

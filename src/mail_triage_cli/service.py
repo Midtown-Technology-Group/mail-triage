@@ -71,6 +71,8 @@ class MailTriageService:
             result.failed_ids = exc.failed
             result.uncertain_ids = exc.uncertain
             result.unattempted_ids = exc.unattempted
+            result.cancelled = exc.cancelled
+            result.retry_after_seconds = exc.retry_after_seconds
         result.count = len(result.ids)
         return result
 

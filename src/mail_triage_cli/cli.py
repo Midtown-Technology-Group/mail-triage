@@ -130,7 +130,7 @@ def mark_matching_read(
     )
     renderer.render_status(result)
     if not result.complete:
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=130 if result.cancelled else 1)
 
 
 @app.command("read")

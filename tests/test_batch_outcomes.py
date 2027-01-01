@@ -7,7 +7,8 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from mail_triage_cli.cli import app
+from mail_triage_cli.cli import app, build_service
+from mail_triage_cli.repository import BatchInterrupted
 
 
 @pytest.fixture
@@ -16,24 +17,30 @@ def graph(monkeypatch):
     # batch serialization, service, CLI exit codes and output in the test.
     state = SimpleNamespace(ids=[], replies=[], calls=[], sleeps=[])
 
-    def request(client, method, url, **kwargs):
-        path = url.removeprefix("https://graph.microsoft.com/v1.0")
-        state.calls.append((method, path, kwargs["json"]))
-        if method == "GET":
+    def send(request):
+        path = request.url.raw_path.decode().split("?")[0].removeprefix("/v1.0")
+        payload = json.loads(request.content) if request.content else None
+        state.calls.append((request.method, path, payload))
+        if request.method == "GET":
             return httpx.Response(200, json={"value": [{"id": i} for i in state.ids]})
-        if method == "PATCH":
+        if request.method == "PATCH":
             return httpx.Response(204)
-        assert (method, path) == ("POST", "/$batch")
+        assert (request.method, path) == ("POST", "/$batch")
         reply = state.replies.pop(0)
-        if isinstance(reply, Exception):
+        if isinstance(reply, BaseException):
             raise reply
+        if isinstance(reply, httpx.Response):
+            return reply
         return httpx.Response(200, json=reply)
 
     monkeypatch.setattr(
         "mail_triage_cli.cli.GraphAuthSession",
         lambda config: SimpleNamespace(config=config, acquire_token=lambda: None),
     )
-    monkeypatch.setattr(httpx.Client, "request", request)
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(send), **kw)
+    )
     monkeypatch.setattr("time.sleep", state.sleeps.append)
     monkeypatch.setenv("MAIL_TRIAGE_SCOPES", "Mail.ReadWrite,Mail.ReadWrite.Shared")
     return state
@@ -214,13 +221,25 @@ def test_throttle_exhaustion_stops_before_next_batch(graph):
 
 @pytest.mark.parametrize(
     ("header", "sleeps"),
-    [("Thu, 01 Jan 1970 00:01:00 GMT", [60]), ("invalid", [1]), ("301", [])],
+    [
+        ("Thu, 01 Jan 1970 00:01:00 GMT", [60]),
+        ("Thu Jan  1 00:01:00 1970", [60]),
+        ("invalid", [1]),
+        ("301", []),
+    ],
 )
-def test_retry_after_date_fallback_and_long_delay(graph, monkeypatch, header, sleeps):
+@pytest.mark.parametrize("whole_batch", [False, True])
+def test_retry_after_date_fallback_and_long_delay(
+    graph, monkeypatch, header, sleeps, whole_batch
+):
     monkeypatch.setattr("time.time", lambda: 0)
     graph.ids = ["throttled"]
-    reply = batch(429)
-    reply["responses"][0]["headers"] = {"RETRY-AFTER": header}
+    headers = {"RETRY-AFTER": header}
+    if whole_batch:
+        reply = httpx.Response(429, headers=headers)
+    else:
+        reply = batch(429)
+        reply["responses"][0]["headers"] = headers
     graph.replies = [reply, batch(204)]
 
     result = run_matching(1)
@@ -228,4 +247,129 @@ def test_retry_after_date_fallback_and_long_delay(graph, monkeypatch, header, sl
     assert graph.sleeps == sleeps
     assert len(graph.calls) == 2 + len(sleeps)
     assert result.exit_code == (0 if sleeps else 1)
-    assert json.loads(result.stdout)["failed_ids"] == ([] if sleeps else graph.ids)
+    receipt = json.loads(result.stdout)
+    assert receipt["failed_ids"] == ([] if sleeps else graph.ids)
+    assert receipt["retry_after_seconds"] == (0 if sleeps else 301)
+
+
+def test_whole_batch_and_item_throttles_share_one_budget(graph):
+    graph.ids = ["ok", "busy"]
+    graph.replies = [
+        httpx.Response(429, headers={"Retry-After": "60"}),
+        batch(204, 429),
+        httpx.Response(429, headers={"Retry-After": "17"}),
+        batch(204),
+    ]
+
+    result = run_matching(2)
+
+    assert [len(call[2]["requests"]) for call in graph.calls[1:]] == [2, 2, 1]
+    assert graph.sleeps == [60, 2]
+    assert result.exit_code == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["ids"] == ["ok"]
+    assert receipt["failed_ids"] == ["busy"]
+    assert receipt["uncertain_ids"] == []
+    assert receipt["retry_after_seconds"] == 17
+
+
+@pytest.mark.parametrize("status", [403, 408, 504])
+def test_whole_batch_rejection_or_ambiguity_stops_writes(graph, status):
+    graph.ids = [f"id-{i}" for i in range(41)]
+    graph.replies = [batch(*([204] * 20)), httpx.Response(status)]
+
+    result = run_matching(41)
+
+    assert result.exit_code == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["ids"] == graph.ids[:20]
+    assert receipt["failed_ids"] == (graph.ids[20:40] if status == 403 else [])
+    assert receipt["uncertain_ids"] == ([] if status == 403 else graph.ids[20:40])
+    assert receipt["unattempted_ids"] == graph.ids[40:]
+    assert len(graph.calls) == 3
+    assert graph.sleeps == []
+
+
+@pytest.mark.parametrize("during_backoff", [False, True])
+def test_ctrl_c_preserves_rejected_and_in_flight_receipts(
+    graph, monkeypatch, during_backoff
+):
+    graph.ids = [f"id-{i}" for i in range(41)]
+    graph.replies = [batch(*([204] * 20))]
+    elapsed = 0
+    monkeypatch.setattr("time.monotonic", lambda: elapsed)
+    if during_backoff:
+        reply = batch(*([204] * 19), 429)
+        reply["responses"][-1]["headers"] = {"Retry-After": "300"}
+        graph.replies.append(reply)
+
+        def interrupt(wait):
+            nonlocal elapsed
+            elapsed = 12.25
+            graph.sleeps.append(wait)
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr("time.sleep", interrupt)
+    else:
+        graph.replies.append(KeyboardInterrupt())
+
+    result = run_matching(41)
+
+    assert result.exit_code == 130
+    assert result.stdout
+    receipt = json.loads(result.stdout)
+    assert receipt["cancelled"] is True
+    assert receipt["complete"] is False
+    assert receipt["count"] == (39 if during_backoff else 20)
+    assert receipt["ids"] == graph.ids[: receipt["count"]]
+    assert receipt["failed_ids"] == (["id-39"] if during_backoff else [])
+    assert receipt["uncertain_ids"] == ([] if during_backoff else graph.ids[20:40])
+    assert receipt["unattempted_ids"] == ["id-40"]
+    assert receipt["retry_after_seconds"] == (288 if during_backoff else 0)
+    assert len(graph.calls) == 3
+    assert graph.sleeps == ([300] if during_backoff else [])
+
+
+def test_single_submission_budget_leaves_original_client_unchanged(graph):
+    service = build_service()
+    session = service.repo.client.auth_session
+    retries = session.config.request_retry_count
+    assert retries > 0
+    graph.replies = [httpx.Response(429), batch(204)]
+
+    with pytest.raises(BatchInterrupted) as stopped:
+        service.repo.mark_read_batched(["busy"], max_attempts=1)
+
+    assert stopped.value.completed == []
+    assert stopped.value.failed == ["busy"]
+    assert len(graph.calls) == 1
+    assert graph.sleeps == []
+    assert service.repo.client.auth_session is session
+    assert session.config.request_retry_count == retries
+
+
+def test_long_throttle_wait_shown_in_human_receipt(graph):
+    graph.ids = ["busy"]
+    graph.replies = [httpx.Response(429, headers={"Retry-After": "600"})]
+
+    result = run_matching(1, "interactive")
+
+    assert result.exit_code == 1
+    assert "600 seconds" in result.stdout
+    assert graph.sleeps == []
+    assert len(graph.calls) == 2
+
+
+def test_ctrl_c_during_retry_only_marks_retried_id_uncertain(graph):
+    graph.ids = ["confirmed", "retry", "denied"]
+    graph.replies = [batch(204, 429, 403), KeyboardInterrupt()]
+
+    result = run_matching(3, "interactive")
+
+    assert result.exit_code == 130
+    assert "cancelled" in result.stdout.lower()
+    assert "Confirmed (1): confirmed" in result.stdout
+    assert "Failed (1): denied" in result.stdout
+    assert "Uncertain (verify before retrying) (1): retry" in result.stdout
+    assert len(graph.calls) == 3
+    assert graph.sleeps == [1]

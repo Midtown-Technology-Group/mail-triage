@@ -49,7 +49,8 @@ class OutputRenderer:
                 summary += f" -> {payload.folder}"
             self.console.print(summary, markup=False)
             if isinstance(payload, MatchingReadResult) and not payload.complete:
-                print("Incomplete. Repeating read-matching can select new mail.")
+                status = "Incomplete (cancelled)" if payload.cancelled else "Incomplete"
+                print(f"{status}. Repeating read-matching can select new mail.")
                 for label, ids in (
                     ("Confirmed", payload.ids),
                     ("Failed", payload.failed_ids),
@@ -58,6 +59,8 @@ class OutputRenderer:
                 ):
                     if ids:
                         print(f"{label} ({len(ids)}):", *ids)
+                if payload.retry_after_seconds:
+                    print(f"Wait at least {payload.retry_after_seconds} seconds before retrying.")
                 print("Use read with verified outstanding IDs in the same account and mailbox.")
             return
         if hasattr(payload, "to"):
