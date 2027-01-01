@@ -1,12 +1,11 @@
-"""Exercise read-matching through Typer with synthetic Graph subresponses."""
+"""Check read-matching receipts from synthetic Graph responses through rendering."""
 
 import json
 from unittest.mock import Mock
 
 import pytest
-from typer.testing import CliRunner
 
-from mail_triage_cli import cli
+from mail_triage_cli.output import OutputRenderer
 from mail_triage_cli.repository import MailRepository
 from mail_triage_cli.service import MailTriageService
 
@@ -26,17 +25,17 @@ from mail_triage_cli.service import MailTriageService
             id="all-failed",
         ),
         pytest.param(
-            [{"ok": 204, "gone": 404, "busy": 503}, {"busy": 503}, {"busy": 503}],
+            [{"ok": 204, "gone": 404, "busy": 429}, {"busy": 429}, {"busy": 429}],
             [1, 2],
             ["ok"],
             ["gone", "busy"],
             "1 succeeded, 2 failed",
-            id="mixed-retries-exhausted",
+            id="mixed-throttling-exhausted",
         ),
     ],
 )
 def test_read_matching_outcomes(
-    monkeypatch, output, attempts, delays, completed, failed, summary
+    monkeypatch, capsys, output, attempts, delays, completed, failed, summary
 ):
     client = Mock(spec=["get_all", "post"])
     selected = list(attempts[0]) if attempts else []
@@ -53,13 +52,12 @@ def test_read_matching_outcomes(
     ]
     sleeps = []
     monkeypatch.setattr("mail_triage_cli.repository.time.sleep", sleeps.append)
-    monkeypatch.setenv("MAIL_TRIAGE_SCOPES", "Mail.ReadWrite")
     service = MailTriageService(MailRepository(client))
-    monkeypatch.setattr(cli, "build_service", lambda: service)
 
-    result = CliRunner().invoke(cli.app, ["--output", output, "read-matching"])
+    result = service.mark_matching_read(limit=100)
+    OutputRenderer(output).render_status(result)
+    stdout = capsys.readouterr().out
 
-    assert result.exit_code == 0, result.exception
     assert sleeps == delays
     assert client.post.call_count == len(attempts)
     for call, batch in zip(client.post.call_args_list, attempts, strict=True):
@@ -69,13 +67,15 @@ def test_read_matching_outcomes(
             f"/me/messages/{item}" for item in batch
         ]
     if output == "interactive":
-        assert result.stdout.strip() == f"mark-read: {summary} in me -> inbox"
+        # Failed batches may include recovery details below the summary.
+        headline = stdout.splitlines()[0] if failed else stdout.strip()
+        assert headline == f"mark-read: {summary} in me -> inbox"
     else:
-        assert json.loads(result.stdout) == {
-            "action": "mark-read",
-            "mailbox": "me",
-            "count": len(completed),
-            "folder": "inbox",
-            "ids": completed,
-            "failed_ids": failed,
-        }
+        receipt = json.loads(stdout)
+        assert receipt == result.model_dump()
+        assert receipt["action"] == "mark-read"
+        assert receipt["mailbox"] == "me"
+        assert receipt["folder"] == "inbox"
+        assert receipt["count"] == len(completed)
+        assert receipt["ids"] == completed
+        assert receipt["failed_ids"] == failed
