@@ -12,11 +12,18 @@ A daily operator pattern for clearing GitHub notification mail efficiently:
 
 ## Heuristic: Oldest-First GitHub Notification Cleanup
 
+Review the oldest candidates within the newest unread messages returned by the limit.
+Sender and subject matches are hints. Check the message before acting.
+
 ```powershell
-# Step 1: Review oldest GitHub notifications first
-.\invoke.ps1 inbox --unread-only --limit 50 |
-    Where-Object { $_.sender -like "*github*" -or $_.subject -like "*[GitHub]*" } |
-    Sort-Object receivedTime
+# Step 1: Preview candidates in the latest 50 unread messages
+$inbox = .\invoke.ps1 --output json inbox --unread-only --limit 50 | ConvertFrom-Json
+$inbox |
+    Where-Object {
+        $_.sender -match 'GitHub' -or $_.sender_address -like '*@github.com' -or
+        $_.subject -match '\[GitHub\]'
+    } |
+    Sort-Object received_at
 
 # Step 2: For each GitHub notification, decide:
 #   - Mark read: Bot chatter, already-handled CI, noise
@@ -39,16 +46,16 @@ A daily operator pattern for clearing GitHub notification mail efficiently:
 
 $env:MAIL_TRIAGE_SCOPES = 'Mail.ReadWrite'
 
-# 1. List GitHub notifications
-$githubMail = .\invoke.ps1 --output json inbox --unread-only --limit 25 |
-    ConvertFrom-Json |
-    Where-Object { $_.senderDisplayName -match 'GitHub|noreply@github.com' } |
-    Sort-Object receivedDateTime
+# 1. Review likely GitHub senders in the latest 25 unread messages
+$inbox = .\invoke.ps1 --output json inbox --unread-only --limit 25 | ConvertFrom-Json
+$githubMail = $inbox |
+    Where-Object { $_.sender -match 'GitHub' -or $_.sender_address -like '*@github.com' } |
+    Sort-Object received_at
 
 # 2. Interactive triage
 foreach ($msg in $githubMail) {
     Write-Host "`n[$($msg.id)] $($msg.subject)" -ForegroundColor Cyan
-    Write-Host "   From: $($msg.senderDisplayName) | $($msg.receivedDateTime)" -ForegroundColor Gray
+    Write-Host "   From: $($msg.sender) <$($msg.sender_address)> | $($msg.received_at)" -ForegroundColor Gray
 
     $action = Read-Host "[R]ead, [A]rchive, [T]odo, [S]kip?"
 
