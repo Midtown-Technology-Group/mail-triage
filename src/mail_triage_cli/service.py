@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from mail_triage_cli.models import MailActionResult, SenderSummary, SentMessageResult
+from mail_triage_cli.models import (
+    MailActionResult,
+    MatchingReadResult,
+    SenderSummary,
+    SentMessageResult,
+)
+from mail_triage_cli.repository import BatchInterrupted
 
 
 class MailTriageService:
@@ -50,20 +56,25 @@ class MailTriageService:
         unread_only: bool = True,
         folder: str = "inbox",
         mailbox: str = "me",
-    ) -> MailActionResult:
+    ) -> MatchingReadResult:
         messages = self.repo.list_messages(limit=limit, unread_only=unread_only, folder=folder, mailbox=mailbox)
         ids = [item.id for item in messages if not item.is_read]
-        completed, failed = (
-            self.repo.mark_read_batched(ids=ids, mailbox=mailbox, is_read=True) if ids else ([], [])
-        )
-        return MailActionResult(
-            action="mark-read",
-            mailbox=mailbox,
-            count=len(completed),
-            folder=folder,
-            ids=completed,
-            failed_ids=failed,
-        )
+        result = MatchingReadResult(action="mark-read", mailbox=mailbox, folder=folder)
+        if not ids:
+            return result
+        try:
+            result.ids, result.failed_ids = self.repo.mark_read_batched(
+                ids=ids, mailbox=mailbox, is_read=True
+            )
+        except BatchInterrupted as exc:
+            result.ids = exc.completed
+            result.failed_ids = exc.failed
+            result.uncertain_ids = exc.uncertain
+            result.unattempted_ids = exc.unattempted
+            result.cancelled = exc.cancelled
+            result.retry_after_seconds = exc.retry_after_seconds
+        result.count = len(result.ids)
+        return result
 
     def move(self, ids: list[str], destination: str, mailbox: str = "me") -> MailActionResult:
         count = self.repo.move_messages(ids=ids, destination=destination, mailbox=mailbox)

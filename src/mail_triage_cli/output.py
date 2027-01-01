@@ -5,6 +5,8 @@ import json
 from rich.console import Console
 from rich.table import Table
 
+from mail_triage_cli.models import MatchingReadResult
+
 
 class OutputRenderer:
     def __init__(self, mode: str = "interactive") -> None:
@@ -45,7 +47,21 @@ class OutputRenderer:
             summary = f"{payload.action}: {payload.count} item(s) in {payload.mailbox}"
             if getattr(payload, "folder", None):
                 summary += f" -> {payload.folder}"
-            self.console.print(summary)
+            self.console.print(summary, markup=False)
+            if isinstance(payload, MatchingReadResult) and not payload.complete:
+                status = "Incomplete (cancelled)" if payload.cancelled else "Incomplete"
+                print(f"{status}. Repeating read-matching can select new mail.")
+                for label, ids in (
+                    ("Confirmed", payload.ids),
+                    ("Failed", payload.failed_ids),
+                    ("Uncertain (verify before retrying)", payload.uncertain_ids),
+                    ("Unattempted", payload.unattempted_ids),
+                ):
+                    if ids:
+                        print(f"{label} ({len(ids)}):", *ids)
+                if payload.retry_after_seconds:
+                    print(f"Wait at least {payload.retry_after_seconds} seconds before retrying.")
+                print("Use read with verified outstanding IDs in the same account and mailbox.")
             return
         if hasattr(payload, "to"):
             recipients = ", ".join(payload.to)

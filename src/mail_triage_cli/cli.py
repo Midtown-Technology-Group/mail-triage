@@ -129,6 +129,8 @@ def mark_matching_read(
         mailbox=mailbox,
     )
     renderer.render_status(result)
+    if not result.complete:
+        raise typer.Exit(code=130 if result.cancelled else 1)
 
 
 @app.command("read")

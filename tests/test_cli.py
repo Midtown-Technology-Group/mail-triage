@@ -2,7 +2,13 @@ from typer.testing import CliRunner
 
 from mail_triage_cli.cli import app
 from mail_triage_cli.config import DEFAULT_CLIENT_ID, load_auth_config
-from mail_triage_cli.models import MailActionResult, MailItem, SenderSummary, SentMessageResult
+from mail_triage_cli.models import (
+    MailActionResult,
+    MailItem,
+    MatchingReadResult,
+    SenderSummary,
+    SentMessageResult,
+)
 
 
 class FakeService:
@@ -50,7 +56,7 @@ class FakeService:
         mailbox: str = "me",
     ):
         self.read_calls.append((["matching"], mailbox, True, limit, unread_only, folder))
-        return MailActionResult(
+        return MatchingReadResult(
             action="mark-read",
             mailbox=mailbox,
             count=1,
